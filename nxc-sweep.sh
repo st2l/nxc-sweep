@@ -1,41 +1,38 @@
 #!/usr/bin/env bash
 #
-# nxc-sweep.sh - Run a curated set of NetExec enumeration modules across one or
-# more protocols against a target, in one shot, with linpeas-style highlighting
-# and "what to do next" hints on findings.
+# nxc-sweep.sh - Run a curated set of NetExec enumeration modules and native
+# flags across one or more protocols against a target, in one shot, with
+# linpeas-style highlighting and "what to do next" hints on findings.
 #
-# Read-only / enumeration modules only. No exploits, no coercion, no file-write.
-# Edit the MODULE arrays below to change what runs (`nxc <proto> -L` lists all).
+# Read-only / enumeration only. No exploits, no coercion, no file-write modules.
+# Edit the MODULE/NATIVE arrays below to change what runs (`nxc <proto> -L` and
+# `nxc <proto> --help` list everything available).
 #
 # Output goes to STDOUT by default. Pass -o <dir> to ALSO save clean (no-color)
-# per-protocol logs and roast hashes there.
+# per-protocol logs and roast hashes there. Verified against NetExec 1.5.1.
 #
 set -euo pipefail
 
 # --------------------------------------------------------------------------- #
-# Curated SAFE module lists - edit these freely. `nxc <proto> -L` lists all.
+# Curated SAFE module lists - edit freely. `nxc <proto> -L` lists all modules.
+# Things that became native flags (delegation, pso, signing) live in the
+# *_NATIVE arrays further down, not here.
 # --------------------------------------------------------------------------- #
 LDAP_MODULES=(
   maq                 # ms-DS-MachineAccountQuota
-  adcs                # find AD CS servers / templates
-  ldap-checker        # LDAP signing & channel binding (relay viability)
-  get-desc-users      # passwords/hints left in user descriptions
-  user-desc           # same idea, all object descriptions
-  find-delegation     # unconstrained / constrained / RBCD
-  pso                 # fine-grained password policies
-  enum_trusts         # domain/forest trusts
-  daclread            # readable interesting DACLs
-  group-mem           # privileged group membership
+  adcs                # AD CS enrollment servers / templates
+  get-desc-users      # passwords/hints in user descriptions
+  user-desc           # all object descriptions
   whoami              # what the supplied creds resolve to
   subnets             # AD sites & subnets
   laps                # LAPS passwords readable by this principal
+  pre2k               # pre-Windows-2000 computer accounts (LDAP module in 1.5+)
 )
 SMB_MODULES=(
   gpp_password        # cpassword in SYSVOL Groups.xml
   gpp_autologin       # autologon creds in SYSVOL
-  spider_plus         # crawl readable shares for files (read-only)
-  pre2k               # pre-Windows-2000 computer accounts
-  enum_av             # installed AV/EDR
+  spider_plus         # crawl readable shares (read-only, metadata only)
+  enum_av             # installed AV/EDR (can be slow -> guarded by timeout)
   veeam               # Veeam stored creds
   winscp              # WinSCP saved sessions
   putty               # PuTTY saved sessions
@@ -46,7 +43,7 @@ MSSQL_MODULES=(
 )
 
 usage() {
-  sed -n '2,11p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'
+  sed -n '2,12p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'
   cat <<'EOF'
 
 Usage:
@@ -56,9 +53,10 @@ Usage:
   -u  username                                                  (default: '')
   -p  password
   -H  NT hash (use instead of -p)
-  -d  domain / realm
+  -d  domain / realm   (use the KERBEROS realm, e.g. pirate.htb, for roasting)
   -P  protocols, comma-separated: ldap,smb,winrm,mssql    (default: ldap,smb)
-  -o  ALSO save clean per-proto logs + roast hashes to this dir (default: stdout)
+  -o  ALSO save clean per-proto logs + roast hashes here (default: stdout only)
+  -T  per-check timeout in seconds                              (default: 120)
   -M  modules only - skip the native --flag checks
   -k  Kerberos auth (-k)
   -C  disable colors (also honored: NO_COLOR env var)
@@ -76,9 +74,9 @@ EOF
 # --------------------------------------------------------------------------- #
 TARGET=""; USER=""; PASS=""; HASH=""; DOMAIN=""
 PROTOCOLS="ldap,smb"; OUTDIR=""; MODULES_ONLY=0; KERBEROS=0; USE_COLOR=1
-EXTRA=()
+TIMEOUT=120; EXTRA=()
 
-while getopts ":t:u:p:H:d:P:o:x:MkCh" opt; do
+while getopts ":t:u:p:H:d:P:o:x:T:MkCh" opt; do
   case "$opt" in
     t) TARGET=$OPTARG ;;
     u) USER=$OPTARG ;;
@@ -87,6 +85,7 @@ while getopts ":t:u:p:H:d:P:o:x:MkCh" opt; do
     d) DOMAIN=$OPTARG ;;
     P) PROTOCOLS=$OPTARG ;;
     o) OUTDIR=$OPTARG ;;
+    T) TIMEOUT=$OPTARG ;;
     x) read -r -a EXTRA <<< "$OPTARG" ;;
     M) MODULES_ONLY=1 ;;
     k) KERBEROS=1 ;;
@@ -119,16 +118,25 @@ else
   ROAST_DIR="$(mktemp -d)"
   trap 'rm -rf "$ROAST_DIR"' EXIT
 fi
+
+# Native --flags (current names in NetExec 1.5.x). ENUM is NTLM-safe; ROAST
+# needs a correct Kerberos realm and is run isolated so a realm error can't
+# kill the rest of the LDAP checks.
 LDAP_NATIVE=(
+  --find-delegation
+  --trusted-for-delegation
+  --password-not-required
+  --admin-count
+  --groups
+  --pso
+  --gmsa
+  --dc-list
+)
+LDAP_ROAST=(
   --asreproast "$ROAST_DIR/asrep.txt"
   --kerberoasting "$ROAST_DIR/kerb.txt"
-  --trusted-for-delegation
-  --admin-count
-  --gmsa
 )
-SMB_NATIVE=(--shares --users --groups --pass-pol --rid-brute)
-WINRM_NATIVE=()
-MSSQL_NATIVE=()
+SMB_NATIVE=(--shares --users --pass-pol --rid-brute)
 
 build_auth() {
   AUTH=("$TARGET")
@@ -145,6 +153,12 @@ build_auth() {
 }
 build_auth
 
+# Strip NetExec/impacket rich tracebacks and BloodHound-db spam so a single
+# Kerberos error doesn't bury the useful output.
+denoise() {
+  grep -avE '[│╭╮╰╯❱]|Account not found in the BloodHound database' || true
+}
+
 # linpeas-style whole-line highlighter: critical=red, check-this=yellow,
 # success=green, failure=grey.
 colorize() {
@@ -153,7 +167,7 @@ colorize() {
     { l=$0 }
     l ~ /Pwn3d!|[Vv]ulnerable|ESC[0-9]|\$krb5(tgs|asrep)|cpassword|UNCONSTRAINED/ {
         printf "\033[1;91m%s\033[0m\n", l; next }
-    l ~ /signing *: *(False|None)|Channel Binding|GenericAll|GenericWrite|WriteDacl|WriteOwner|AddKeyCredentialLink|WRITE|DONT_REQ_PREAUTH|LAPS|TRUSTED_TO_AUTH|Machine Account Quota: *[1-9]/ {
+    l ~ /signing *: *(False|None)|GenericAll|GenericWrite|WriteDacl|WriteOwner|AddKeyCredentialLink|WRITE|DONT_REQ_PREAUTH|password-not-required|PASSWD_NOTREQD|LAPS|TRUSTED_TO_AUTH|MachineAccountQuota: *[1-9]/ {
         printf "\033[1;93m%s\033[0m\n", l; next }
     l ~ /\[\+\]/ { printf "\033[1;92m%s\033[0m\n", l; next }
     l ~ /\[-\]/  { printf "\033[90m%s\033[0m\n",   l; next }
@@ -161,63 +175,88 @@ colorize() {
 }
 
 # Inspect a check's output for high-signal findings and print next-step hints.
+# Each unique hint is shown only once per run to avoid repeating on every check.
+declare -A SEEN_HINTS=()
 scan() {
   local out=$1
-  hint() { printf '%b\n' "${HINT}  ┗━► $*${RST}"; }
+  hint() {
+    [ -n "${SEEN_HINTS[$*]:-}" ] && return 0
+    SEEN_HINTS[$*]=1
+    printf '%b\n' "${HINT}  ┗━► $*${RST}"
+  }
   grep -qi  'Pwn3d!'                          <<<"$out" && hint "ADMIN on host -> dump creds: nxc smb <t> -u .. -p .. --sam --lsa  (or secretsdump.py)"
   grep -q   '\$krb5asrep'                      <<<"$out" && hint "AS-REP hash -> crack: hashcat -m 18200 hash.txt rockyou.txt"
   grep -q   '\$krb5tgs'                        <<<"$out" && hint "Kerberoast hash -> crack: hashcat -m 13100 hash.txt rockyou.txt"
   grep -qi  'cpassword'                        <<<"$out" && hint "GPP cpassword -> decrypt: gpp-decrypt <blob>  (AES key is public)"
   grep -qiE 'ESC[0-9]+|Vulnerable'             <<<"$out" && hint "ADCS template vuln -> certipy find -vulnerable, then certipy req (see ESCx)"
+  grep -qiE 'PKI Enrollment Server|Found CN'   <<<"$out" && hint "AD CS present -> certipy find -vulnerable -u <u>@<dom> -p <p> -dc-ip <ip> -stdout"
   grep -qiE 'signing *: *(False|None)'         <<<"$out" && hint "Signing OFF -> relay: ntlmrelayx.py -t ldap://<dc> -smb2support --delegate-access"
   grep -qiE 'GenericAll|GenericWrite|WriteDacl|WriteOwner|AddKeyCredentialLink|\bWRITE\b' <<<"$out" && hint "Writable ACL -> shadow creds (certipy shadow auto) / targeted kerberoast / RBCD"
-  grep -qi  'DONT_REQ_PREAUTH'                 <<<"$out" && hint "AS-REP roastable acct -> nxc ldap <t> --asreproast hash.txt"
+  grep -qiE 'DONT_REQ_PREAUTH|password-not-required|PASSWD_NOTREQD' <<<"$out" && hint "AS-REP roastable / no-preauth acct -> nxc ldap <t> --asreproast hash.txt"
   grep -qiE 'UNCONSTRAINED'                    <<<"$out" && hint "Unconstrained deleg -> coerce DC auth + capture TGT (krbrelayx / printerbug)"
-  grep -qiE 'Machine Account Quota: *[1-9]'    <<<"$out" && hint "MAQ>0 -> add a computer (addcomputer.py) to set up RBCD"
-  grep -qi  'laps'                             <<<"$out" && hint "LAPS in play -> read pw: nxc ldap <t> --laps ; then nxc smb --local-auth"
+  grep -qiE 'MachineAccountQuota: *[1-9]'      <<<"$out" && hint "MAQ>0 -> add a computer (addcomputer.py) to set up RBCD"
+  grep -qiE 'ms-MCS-AdmPwd|msLAPS'             <<<"$out" && hint "LAPS readable -> creds are right there; use with nxc smb --local-auth"
+  grep -qi  'KDC_ERR_WRONG_REALM'              <<<"$out" && hint "Wrong realm -> re-run roasting with -d <real-kerberos-realm> (see SMB banner domain)"
   return 0
 }
 
+# Core: run one nxc invocation, denoise, colorize to stdout, save clean, scan.
 run_check() {                       # proto, nxc-args...
   local proto=$1; shift
-  local out
-  out="$(nxc "$proto" "${AUTH[@]}" "$@" 2>&1 || true)"
+  local out rc
+  out="$(timeout "$TIMEOUT" nxc "$proto" "${AUTH[@]}" "$@" 2>&1)" && rc=0 || rc=$?
+  [ "$rc" -eq 124 ] && out="${out}"$'\n'"[timeout] check exceeded ${TIMEOUT}s and was killed"
+  out="$(printf '%s\n' "$out" | denoise)"
   printf '%s\n' "$out" | colorize
   [ -n "$OUTDIR" ] && printf '%s\n' "$out" >> "$OUTDIR/$proto.txt"
   scan "$out"
   return 0
 }
 
-run_proto() {
-  local proto=$1; shift
-  local -n modules=$1; shift
-  local -n native=$1
-  printf '%b\n' "\n${HDR}════════════════════ ${proto^^} ════════════════════${RST}"
-  if [ "$MODULES_ONLY" -eq 0 ] && [ "${#native[@]}" -gt 0 ]; then
-    printf '%b\n' "${INFO}[*] native checks${RST}"
-    run_check "$proto" "${native[@]}"
-  fi
-  local m
+section() { printf '%b\n' "\n${HDR}════════════════════ ${1^^} ════════════════════${RST}"; }
+step()    { printf '%b\n' "${INFO}[*] $1${RST}"; }
+
+run_modules() {                     # proto, array-name
+  local proto=$1; local -n modules=$2; local m
   for m in "${modules[@]}"; do
-    printf '%b\n' "${INFO}[*] -M ${m}${RST}"
+    step "-M $m"
     run_check "$proto" -M "$m"
   done
 }
 
-printf '%b\n' "${HDR}### nxc-sweep -> ${TARGET}  (protocols: ${PROTOCOLS})${RST}"
+printf '%b\n' "${HDR}### nxc-sweep -> ${TARGET}  (protocols: ${PROTOCOLS}, timeout: ${TIMEOUT}s)${RST}"
 IFS=',' read -r -a WANTED <<< "$PROTOCOLS"
 for proto in "${WANTED[@]}"; do
   case "$proto" in
-    ldap)  run_proto ldap  LDAP_MODULES  LDAP_NATIVE ;;
-    smb)   run_proto smb   SMB_MODULES   SMB_NATIVE  ;;
-    winrm) run_proto winrm WINRM_MODULES WINRM_NATIVE ;;
-    mssql) run_proto mssql MSSQL_MODULES MSSQL_NATIVE ;;
+    ldap)
+      section ldap
+      if [ "$MODULES_ONLY" -eq 0 ]; then
+        step "native enum (delegation, pso, admin-count, gmsa, ...)"
+        run_check ldap "${LDAP_NATIVE[@]}"
+        step "roasting (asreproast + kerberoasting)"
+        run_check ldap "${LDAP_ROAST[@]}"
+      fi
+      run_modules ldap LDAP_MODULES
+      ;;
+    smb)
+      section smb
+      [ "$MODULES_ONLY" -eq 0 ] && { step "native (shares, users, pass-pol, rid-brute)"; run_check smb "${SMB_NATIVE[@]}"; }
+      run_modules smb SMB_MODULES
+      ;;
+    winrm)
+      section winrm
+      run_modules winrm WINRM_MODULES
+      ;;
+    mssql)
+      section mssql
+      run_modules mssql MSSQL_MODULES
+      ;;
     *) echo "warn: unknown protocol '$proto', skipping" >&2 ;;
   esac
 done
 
 printf '%b\n' "\n${HDR}### done${RST}"
-printf '%b\n' "${INFO}next: feed paths to BloodHound and check ADCS:${RST}"
+printf '%b\n' "${INFO}next: map paths with BloodHound and check ADCS:${RST}"
 printf '%b\n' "  bloodhound-python -u <u> -p <p> -d ${DOMAIN:-<domain>} -ns <dc-ip> -c All --zip"
 printf '%b\n' "  certipy find -u <u>@${DOMAIN:-<domain>} -p <p> -dc-ip <dc-ip> -vulnerable -stdout"
 [ -n "$OUTDIR" ] && printf '%b\n' "${INFO}saved logs -> ${OUTDIR}/${RST}"

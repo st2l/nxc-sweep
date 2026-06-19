@@ -26,8 +26,9 @@ Edit the arrays at the top of the script to add or remove modules — run
 
 ## Requirements
 
-- [NetExec](https://github.com/Pennyw0rth/NetExec) (`nxc`) in `PATH`
-- Bash 4.3+ (uses namerefs)
+- [NetExec](https://github.com/Pennyw0rth/NetExec) (`nxc`) in `PATH` — module and
+  flag names are verified against **NetExec 1.5.1**
+- Bash 4.3+ (uses namerefs), `timeout` (coreutils)
 
 ## Usage
 
@@ -38,15 +39,26 @@ Edit the arrays at the top of the script to add or remove modules — run
   -u  username                                                 (default: '')
   -p  password
   -H  NT hash (use instead of -p)
-  -d  domain / realm
+  -d  domain / realm   (use the KERBEROS realm for roasting — see note below)
   -P  protocols, comma-separated: ldap,smb,winrm,mssql   (default: ldap,smb)
   -o  ALSO save clean per-proto logs + roast hashes here (default: stdout only)
+  -T  per-check timeout in seconds                       (default: 120)
   -M  modules only - skip the native --flag checks (roast/delegation/etc.)
   -k  use Kerberos auth (-k)
   -C  disable colors (also honored: NO_COLOR env var)
   -x  extra args passed verbatim to every nxc call (quote them)
   -h  help
 ```
+
+Each check is wrapped in `timeout` so a slow/hanging module (e.g. `enum_av`)
+can't stall the whole sweep — it's killed after `-T` seconds and the sweep
+continues. NetExec's noisy Python tracebacks (e.g. from a Kerberos realm
+mismatch) are stripped to a one-line error.
+
+> **Kerberos realm note:** roasting (`--asreproast`/`--kerberoasting`) needs the
+> real Kerberos realm in `-d`, which can differ from the DNS name you use to
+> reach the host. A `KDC_ERR_WRONG_REALM` means `-d` is wrong — check the domain
+> shown in the SMB banner and re-run with that.
 
 ## Examples
 
@@ -69,16 +81,22 @@ Edit the arrays at the top of the script to add or remove modules — run
 
 ## What it runs
 
-**LDAP** — `maq`, `adcs`, `ldap-checker`, `get-desc-users`, `user-desc`,
-`find-delegation`, `pso`, `enum_trusts`, `daclread`, `group-mem`, `whoami`,
-`subnets`, `laps`, plus native `--asreproast`, `--kerberoasting`,
-`--trusted-for-delegation`, `--admin-count`, `--gmsa`.
+**LDAP** — native: `--find-delegation`, `--trusted-for-delegation`,
+`--password-not-required`, `--admin-count`, `--groups`, `--pso`, `--gmsa`,
+`--dc-list`, then isolated roasting (`--asreproast` + `--kerberoasting`);
+modules: `maq`, `adcs`, `get-desc-users`, `user-desc`, `whoami`, `subnets`,
+`laps`, `pre2k`.
 
-**SMB** — `gpp_password`, `gpp_autologin`, `spider_plus`, `pre2k`, `enum_av`,
-`veeam`, `winscp`, `putty`, plus native `--shares --users --groups --pass-pol
---rid-brute`.
+**SMB** — native: `--shares --users --pass-pol --rid-brute`; modules:
+`gpp_password`, `gpp_autologin`, `spider_plus`, `enum_av`, `veeam`, `winscp`,
+`putty`.
 
 **MSSQL** — `mssql_priv`.
+
+> Built for NetExec 1.5.x: delegation/PSO/signing checks are native flags now,
+> and `pre2k` is an LDAP module. Edit the `*_MODULES` / `*_NATIVE` arrays at the
+> top of the script to adjust; run `nxc <proto> -L` and `nxc <proto> --help` to
+> see what your installed version supports.
 
 By default everything prints to stdout (colored). With `-o <dir>`, clean
 (no-color) output is also saved per-protocol to `<dir>/<proto>.txt`, and roast
