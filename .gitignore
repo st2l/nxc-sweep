@@ -1,0 +1,4 @@
+nxc-sweep-*/
+*.txt
+*.zip
+.DS_Store
