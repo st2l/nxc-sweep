@@ -7,6 +7,12 @@ Stop typing thirty `nxc -M ...` commands from memory on every box. Define the
 modules you care about once, then sweep any host, CIDR, or host-list with a
 single command.
 
+Output is **linpeas-style**: findings are highlighted (critical = red, worth
+checking = yellow, success = green), and every high-signal hit prints a
+`┗━►` hint telling you the next command to run (crack the hash, relay the
+signing-off DC, abuse the writable ACL, etc.). Results go to **stdout by
+default** — pass `-o <dir>` if you also want saved logs.
+
 ## Why only some modules
 
 The script runs **read-only / enumeration modules only** — no exploits, no
@@ -34,9 +40,10 @@ Edit the arrays at the top of the script to add or remove modules — run
   -H  NT hash (use instead of -p)
   -d  domain / realm
   -P  protocols, comma-separated: ldap,smb,winrm,mssql   (default: ldap,smb)
-  -o  output directory                          (default: nxc-sweep-<target>)
+  -o  ALSO save clean per-proto logs + roast hashes here (default: stdout only)
   -M  modules only - skip the native --flag checks (roast/delegation/etc.)
   -k  use Kerberos auth (-k)
+  -C  disable colors (also honored: NO_COLOR env var)
   -x  extra args passed verbatim to every nxc call (quote them)
   -h  help
 ```
@@ -55,6 +62,9 @@ Edit the arrays at the top of the script to add or remove modules — run
 
 # modules only, skip the roast/delegation native flags
 ./nxc-sweep.sh -t dc01.corp.local -u svc -p 'pw' -d corp.local -M
+
+# also save clean logs to ./loot (stdout stays colored)
+./nxc-sweep.sh -t 10.10.10.5 -u svc -p 'pw' -d corp.local -o loot
 ```
 
 ## What it runs
@@ -70,8 +80,10 @@ Edit the arrays at the top of the script to add or remove modules — run
 
 **MSSQL** — `mssql_priv`.
 
-Output is written per-protocol to `<outdir>/<proto>.txt`, and roast hashes land
-in `asrep.txt` / `kerb.txt`.
+By default everything prints to stdout (colored). With `-o <dir>`, clean
+(no-color) output is also saved per-protocol to `<dir>/<proto>.txt`, and roast
+hashes land in `<dir>/asrep.txt` / `<dir>/kerb.txt`. Without `-o`, roast hashes
+still print to stdout (the temp files used for them are auto-removed).
 
 ## Disclaimer
 
