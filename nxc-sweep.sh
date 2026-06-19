@@ -110,7 +110,7 @@ done
 [ -z "$TARGET" ] && { echo "error: -t <target> is required" >&2; usage 1; }
 command -v nxc >/dev/null 2>&1 || { echo "error: nxc (NetExec) not found in PATH" >&2; exit 1; }
 
-[ -z "$OUTDIR" ] && OUTDIR="nxc-sweep-$(basename "$TARGET" | tr -c 'A-Za-z0-9._-' '_')"
+[ -z "$OUTDIR" ] && OUTDIR="nxc-sweep-$(printf '%s' "$(basename "$TARGET")" | tr -c 'A-Za-z0-9._-' '_')"
 mkdir -p "$OUTDIR"
 
 # Build the shared auth/argument array used by every nxc invocation.
@@ -125,6 +125,7 @@ build_auth() {
   fi
   [ "$KERBEROS" -eq 1 ] && AUTH+=(-k)
   [ "${#EXTRA[@]}" -gt 0 ] && AUTH+=("${EXTRA[@]}")
+  return 0   # never let a false trailing test trip `set -e` on the caller
 }
 build_auth
 
