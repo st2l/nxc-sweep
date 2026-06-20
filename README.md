@@ -7,18 +7,31 @@ Stop typing thirty `nxc -M ...` commands from memory on every box. Define the
 modules you care about once, then sweep any host, CIDR, or host-list with a
 single command.
 
-Output is **linpeas-style**: findings are highlighted (critical = red, worth
-checking = yellow, success = green), and every high-signal hit prints a
-`┗━►` hint telling you the next command to run (crack the hash, relay the
-signing-off DC, abuse the writable ACL, etc.). Results go to **stdout by
-default** — pass `-o <dir>` if you also want saved logs.
+Output is **linpeas-style** and built to read at a glance:
+
+- a boxed **config banner** up top — target, auth, domain, protocols, timeout,
+  output — so it's clear *what* is running *where*;
+- per-protocol section rules (`━━ LDAP @ host ━━`) and a one-line description
+  next to every module, so each check says what it is;
+- findings are highlighted (critical = red, worth checking = yellow, success =
+  green), and every high-signal hit prints a `┗━►` hint with the next command to
+  run (crack the hash, relay the signing-off DC, abuse the writable ACL, etc.);
+- a **findings recap** at the end collects every actionable lead in one place,
+  so you don't scroll back through the full sweep.
+
+Results go to **stdout by default** — pass `-o <dir>` if you also want saved logs.
 
 ## Why only some modules
 
 The script runs **read-only / enumeration modules only** — no exploits, no
-auth-coercion, no file-write modules. Things like `zerologon`, `nopac`,
-`ms17-010`, `petitpotam`, and `coerce_plus` are deliberately left out: they can
-crash a DC or fire callbacks, and they need a human decision, not a blind loop.
+file-write modules. Things like `zerologon`, `nopac`, and `ms17-010` are
+deliberately left out: they can crash a DC and need a human decision, not a
+blind loop.
+
+The one coercion entry, `coerce_plus`, runs **check-only**: with no `LISTENER`
+option NetExec never sends a callback — it just reports which coercion vectors
+(DFSCoerce, PetitPotam, ShadowCoerce, PrinterBug, MSEven) the target answers to.
+The recap then tells you how to actually relay it if you choose to.
 
 Everything that runs is safe to point at a target you're authorized to test.
 Edit the arrays at the top of the script to add or remove modules — run
@@ -89,7 +102,7 @@ modules: `maq`, `adcs`, `get-desc-users`, `user-desc`, `whoami`, `subnets`,
 
 **SMB** — native: `--shares --users --pass-pol --rid-brute`; modules:
 `gpp_password`, `gpp_autologin`, `spider_plus`, `enum_av`, `veeam`, `winscp`,
-`putty`.
+`putty`, `coerce_plus` (coercion vectors — check-only, no `LISTENER`).
 
 **MSSQL** — `mssql_priv`.
 
